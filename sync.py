@@ -1,4 +1,4 @@
-import json, io, zipfile, re, hashlib, datetime, urllib.request, urllib.parse
+import json, io, zipfile, re, hashlib, datetime, urllib.request, urllib.parse, time, unicodedata
 from pathlib import Path
 from bs4 import BeautifulSoup
 BASE=Path(__file__).parent/'site'/'data'
@@ -35,24 +35,54 @@ def parse_laws(raw, key):
  return out,payload.get('UpdateDate','')
 def parse_specs(raw,key,url):
  soup=BeautifulSoup(raw,'html.parser'); rows=[]; seen=set()
+ def clean(x):return ' '.join(unicodedata.normalize('NFKC',x).replace('\u200b','').split())
  for tr in soup.select('tr'):
-  cells=[x.get_text(' ',strip=True) for x in tr.find_all(['td','th'],recursive=False)]
+  nodes=tr.find_all(['td','th'],recursive=False)
+  cells=[clean(x.get_text(' ',strip=True)) for x in nodes]
   for i,cell in enumerate(cells[:-1]):
-   m=re.fullmatch(r'\*?\s*(\d{5}[A-Z]?)',cell)
-   if not m:continue
-   code=m[1];name=cells[i+1].lstrip('* ').strip()
-   if not name or code in seen:continue
+   codes=re.findall(r'(?<![0-9A-Z])\d{5}[A-Z]?(?![0-9A-Z])',cell)
+   if not codes or len(set(codes))!=1:continue
+   code=codes[0]
+   # A code cell may repeat the same chapter number for different download formats.
+   remainder=re.sub(r'(?<![0-9A-Z])\d{5}[A-Z]?(?![0-9A-Z])','',cell)
+   if re.sub(r'[\s*＊第章、,／/()（）]','',remainder):continue
+   name=cells[i+1].lstrip('* ').strip()
+   if not name or code in seen or not re.search(r'[\u3400-\u9fff]',name):continue
    seen.add(code); prefix=code[:2]; cat={'01':'公共工程','02':'土木工程','03':'土木工程','04':'土木工程','05':'土木工程','07':'裝修工程','08':'裝修工程','09':'裝修工程','13':'消防工程','15':'水電工程','16':'水電工程'}.get(prefix,'公共工程')
    rows.append(dict(id=key+'-'+code,code=code,name=name,category=cat,kind='規範',source=key,url=url,detail='｜'.join(cells[i+2:]),articles=[]))
- if len(rows)<10:raise ValueError('未取得足夠的章節表格；可能為動態網站或版型變更')
- return rows,''
+ if len(rows)<(50 if key=='nlma' else 10):raise ValueError('章節表格資料不足 ('+str(len(rows))+')；可能為動態網站或版型變更')
+ date=''
+ if key=='nlma':
+  matches=re.findall(r'(\d{3}\.\d{1,2}\.\d{1,2})\s*國署建工字[^。\n]{0,80}修訂本署建築施工規範',soup.get_text(' ',strip=True))
+  if matches:date=max(matches,key=lambda d:tuple(map(int,d.split('.'))))+'（索引頁修訂公告，非各章版本）'
+ return rows,date
+
+def fetch_specs(key,url):
+ candidates=[url]
+ if key=='nlma':
+  candidates.append('https://www.nlma.gov.tw/ch/titlelist/bizupdates/4740')
+ else:
+  candidates.append(url)
+ errors=[]
+ for i,candidate in enumerate(candidates):
+  if i:time.sleep(5)
+  try:
+   req=urllib.request.Request(candidate,headers={'User-Agent':'Mozilla/5.0 (compatible; EngineeringLawApp/2.1; public data synchronization)','Accept':'text/html,application/xhtml+xml','Accept-Language':'zh-TW,zh;q=0.9,en;q=0.5'})
+   with urllib.request.urlopen(req,timeout=90) as response:
+    raw=response.read(15*1024*1024+1)
+    if len(raw)>15*1024*1024:raise ValueError('HTML too large')
+   return parse_specs(raw,key,candidate)
+  except Exception as e:
+   errors.append(str(e));print(key,candidate,'FAILED',e,flush=True)
+ raise ValueError('；'.join(errors))
+
 def run():
  BASE.mkdir(parents=True,exist_ok=True); manifest=load(BASE/'manifest.json',{'sources':{}}); status=manifest.setdefault('sources',{})
  for key,(label,url) in SOURCES.items():
   old=status.get(key,{}); now=stamp(); path=BASE/(key+'.json'); prev=load(path,[])
   state={**old,'label':label,'url':url,'checked':now}
   try:
-   raw=get(url); rows,date=parse_laws(raw,key) if key in ('law','order') else parse_specs(raw,key,url)
+   rows,date=parse_laws(get(url),key) if key in ('law','order') else fetch_specs(key,url)
    if len(prev)>0 and len(rows)<len(prev)*.7:raise ValueError('資料量異常下降，保留舊資料')
    digest=hashlib.sha256(json.dumps(rows,ensure_ascii=False,sort_keys=True).encode()).hexdigest()
    if digest!=old.get('hash') or not path.exists():
